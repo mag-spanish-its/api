@@ -1,0 +1,47 @@
+# Local development. All ports are open to this computer only, because the database password is public.
+services:
+  api:
+    build: .
+    command: sh -c "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --reload-dir app"
+    environment:
+      DATABASE_URL: postgresql+asyncpg://its:its@db:5432/its
+      WATCHFILES_FORCE_POLLING: "true" # reload on save also works on Windows
+      COOKIE_SECURE: "false" # localhost has no HTTPS
+      LOG_JSON: "false"
+      TZ: Europe/Ljubljana # for the times in the log
+    env_file: # your own secrets, see .env.example
+      - path: .env
+        required: false
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - .:/code
+      - ../domain/staging:/textbooks:ro # in the its_app repo
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: its
+      POSTGRES_PASSWORD: its
+      POSTGRES_DB: its
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U its"]
+      interval: 2s
+      retries: 15
+
+  adminer: # look at the database in the browser
+    image: adminer:5
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      - db
+
+volumes:
+  db-data:
