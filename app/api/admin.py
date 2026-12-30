@@ -1,4 +1,4 @@
-"""Only for the holder of the admin key: create learners and manage their access codes."""
+"""Only for the holder of the admin key: create learners, manage their access codes and change the settings."""
 
 from datetime import UTC, datetime
 from typing import Annotated
@@ -14,6 +14,7 @@ from app.access.callers import require_admin
 from app.access.codes import ACCESS_LASTS, hash_access_code, new_access_code
 from app.database import Session
 from app.learner.tables import Learner, LoginSession
+from app.tutor.settings import TutorSettings, change_settings, load_settings
 
 log = structlog.get_logger()
 router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(require_admin)])
@@ -100,6 +101,27 @@ async def change_learner(learner_id: int, change: LearnerChange, session: Sessio
     log.info("learner_changed", learner=learner.id, active=learner.active,
              access_expires_at=learner.access_expires_at.isoformat())
     return LearnerRow.model_validate(learner)
+
+
+@router.get("/settings")
+async def get_settings(session: Session) -> TutorSettings:
+    """The current settings."""
+    return await load_settings(session)
+
+
+@router.patch("/settings")
+async def patch_settings(change: TutorSettings, session: Session) -> TutorSettings:
+    """Change settings. Leave out what should stay the same. It counts from the next exercise or explanation on.
+
+    exercise_mode: **domain** = our own lines, **llm** = a model that only gets the topic, **llm_examples** = a model
+    that also gets our explanation and our lines to imitate.
+
+    explanation_mode: **domain** = our explanation of the topic, **llm** = a model that only sees the line and the answer,
+    **llm_domain** = a model that also gets our explanation and rules."""
+    settings = await change_settings(session, change)
+    await session.commit()
+    log.info("settings_changed", **settings.model_dump())
+    return settings
 
 
 async def find_learner(learner_id: int, session: AsyncSession) -> Learner:

@@ -6,7 +6,7 @@ from sqlalchemy import func, select
 
 from app.access.callers import CurrentLearner
 from app.database import Session
-from app.domain.tables import Concept, Lesson, Word
+from app.domain.tables import Concept, Section, Word
 from app.learner.tables import LearnerWord, Mastery
 
 router = APIRouter(tags=["learner"])
@@ -23,9 +23,8 @@ class ConceptProgress(BaseModel):
     id: str
     title: str
     title_en: str
-    unit: int
-    lesson: str
-    lesson_en: str
+    section: str
+    section_en: str
     status: str  # not_started, in_progress or mastered
     mastery: float | None  # from 0 to 1; empty until the first answer
     answered: int  # graded gaps
@@ -69,11 +68,11 @@ async def get_me(learner: CurrentLearner) -> Me:
 
 @router.get("/progress")
 async def get_progress(learner: CurrentLearner, session: Session) -> Progress:
-    """Mastery of every tracked concept, in the order of the book."""
+    """Mastery of every tracked concept, in the order they are taught."""
     concepts = [
-        describe(concept, lesson, mastery)
-        for concept, lesson, mastery in await session.execute(
-            select(Concept, Lesson, Mastery).join(Lesson, Concept.lesson_id == Lesson.id)
+        describe(concept, section, mastery)
+        for concept, section, mastery in await session.execute(
+            select(Concept, Section, Mastery).join(Section, Concept.section_id == Section.id)
             .outerjoin(Mastery, (Mastery.concept_id == Concept.id) & (Mastery.learner_id == learner.id))
             .where(Concept.tracked, Concept.active).order_by(Concept.position)
         )
@@ -107,11 +106,11 @@ async def get_words(learner: CurrentLearner, session: Session) -> list[MetWord]:
                     last_met_at=met.last_met_at) for word, met in rows]
 
 
-def describe(concept: Concept, lesson: Lesson, mastery: Mastery | None) -> ConceptProgress:
+def describe(concept: Concept, section: Section, mastery: Mastery | None) -> ConceptProgress:
     status = "not_started" if mastery is None else "mastered" if mastery.mastered_at else "in_progress"
     return ConceptProgress(
         id=concept.id, title=concept.title, title_en=concept.title_en,
-        unit=lesson.unit_number, lesson=lesson.title, lesson_en=lesson.title_en, status=status,
+        section=section.title, section_en=section.title_en, status=status,
         mastery=round(mastery.p_known, 3) if mastery else None, answered=mastery.n_obs if mastery else 0,
         right=mastery.n_correct if mastery else 0, review_due=mastery.review_due if mastery else None,
     )

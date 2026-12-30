@@ -10,7 +10,7 @@ from app.access.callers import COOKIE, CurrentLearner
 from app.access.codes import hash_access_code, hash_token, new_token
 from app.api.learners import Me
 from app.config import settings
-from app.database import Session
+from app.database import LOGIN, Session, act_as
 from app.learner.tables import Learner, LoginSession
 
 LOGIN_LASTS = timedelta(days=90)
@@ -24,9 +24,11 @@ class Login(BaseModel):
 
 
 @router.post("/login")
-async def log_in(login: Login, response: Response, session: Session) -> Me:
+async def log_in(login: Login, response: Response, session: Session,
+                 old_token: Annotated[str | None, Cookie(alias=COOKIE, include_in_schema=False)] = None) -> Me:
     """Log in with an access code. Sets the cookie that identifies the learner from then on."""
     now = datetime.now(UTC)
+    await act_as(session, LOGIN)
     learner = await session.scalar(
         select(Learner).where(Learner.access_code_hash == hash_access_code(login.code), Learner.active)
     )
@@ -42,6 +44,8 @@ async def log_in(login: Login, response: Response, session: Session) -> Me:
     await session.execute(
         delete(LoginSession).where(LoginSession.learner_id == learner.id, LoginSession.expires_at <= now)
     )
+    if old_token:  # this browser was logged in already, and its cookie is replaced now
+        await session.execute(delete(LoginSession).where(LoginSession.token_hash == hash_token(old_token)))
     session.add(LoginSession(token_hash=hash_token(token), learner_id=learner.id, expires_at=now + LOGIN_LASTS))
     await session.commit()
     log.info("logged_in")

@@ -1,0 +1,23 @@
+# Which AI model does which job. A change counts from the next call on, without a restart.
+#
+# model        id from openrouter.ai/models; it must support "structured outputs". Ids that end in :free cost nothing
+# fallback     optional: used when the model does not answer. Not :free costs money, also after a free model
+# temperature  optional: not every model accepts it
+# thinking     optional: none, minimal, low, medium or high. Less is faster, more can be better
+# max_tokens   optional: longest answer, thinking included (8000)
+# seconds      optional: give up after this long (60)
+
+[generate_exercise]
+model = "prime-intellect/intellect-4:free"
+fallback = "particle-ai/particle-1:free"
+thinking = "low"
+
+[explain_mistake]
+model = "prime-intellect/intellect-4:free"
+fallback = "particle-ai/particle-1:free"
+thinking = "low"
+
+[check_answer]
+model = "prime-intellect/intellect-4:free"
+fallback = "particle-ai/particle-1:free"
+thinking = "low"

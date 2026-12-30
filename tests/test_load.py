@@ -1,109 +1,113 @@
 from copy import deepcopy
 
-from helpers import book, concept, exercise, item, lesson, word
+from helpers import concept, exercise, item, model, section, word
 from sqlalchemy import select
 
-from app.domain.load import load_textbook
-from app.domain.tables import Book, Concept, Exercise, Item, ItemTarget, ItemWord, Lesson, Word
+from app.domain.load import load_domain
+from app.domain.tables import (
+    Concept, Exercise, Item, ItemTarget, ItemWord, Section, Version, Word, WordGroup,
+)
 
-
-BOOK = book(
-    lesson([concept("test-ser")], [
-        exercise("p1-1", [
-            item("p1-1-1", "Yo ___ Ana y tú ___ Luis.", [["soy"], ["eres"]], [["test-ser"], []], ["test-ser-w"]),
-            item("p1-1-2", "Yo ___ alto.", [["soy"]], [["test-ser"]])], word_bank=["soy", "eres"])]),
-    lesson([concept("test-estar")], [
-        exercise("p2-1", [
-            item("p2-1-1", "Yo ___ aquí.", [["estoy"]], [["test-estar", "test-ser"]], ["test-ser-w", "test-w"])])],
-           words=[word("test-w", "aquí", "here"), word("test-ser-w", "ser", "to be")]),
+MODEL = model(
+    section("test-1", [concept("test-ser", exercise("test-ser-e1", [
+        item("test-ser-e1-1", "Yo ___ Ana y tú ___ Luis.", [["soy"], ["eres"]], [["test-ser"], []], ["test-ser-w"]),
+        item("test-ser-e1-2", "Yo ___ alto.", [["soy"]], [["test-ser"]], options=["soy", "es"])]))]),
+    section("test-2", [concept("test-estar", exercise("test-estar-e1", [
+        item("test-estar-e1-1", "Yo ___ aquí.", [["estoy"]], [["test-estar", "test-ser"]], ["test-ser-w", "test-w"])]))],
+            words=[word("test-w", "aquí", "here"), word("test-ser-w", "ser", "to be")], level="A2"),
 )
 
 
-async def ids(session, table, book_column, *where) -> list[str]:
-    return list(await session.scalars(select(table.id).where(book_column.like("test-%"), *where).order_by(table.position)))
+async def load(session, changed: dict = MODEL, version: str = "v1") -> None:
+    await load_domain(session, changed, "test.json", version)
 
 
-def test_loads_the_whole_book_in_order(run_in_database):
+async def ids(session, table, *where) -> list[str]:
+    return list(await session.scalars(select(table.id).where(*where).order_by(table.position)))
+
+
+def test_loads_the_whole_file_in_order(run_in_database):
     async def check(session) -> None:
-        await load_textbook(session, BOOK, "v1")
+        await load(session)
 
-        loaded = await session.get(Book, "test")
-        assert (loaded.title, loaded.file_hash) == ("Libro", "v1")
-        assert await ids(session, Lesson, Lesson.id) == ["test-1.1", "test-1.2"]
-        assert await ids(session, Concept, Concept.lesson_id) == ["test-ser", "test-estar"]
-        assert await ids(session, Exercise, Exercise.id) == ["test-p1-1", "test-p2-1"]
-        assert await ids(session, Item, Item.id) == ["test-p1-1-1", "test-p1-1-2", "test-p2-1-1"]
+        version = await session.get(Version, "v1")
+        assert (version.file, version.level, version.sources) == ("test.json", "A1", [{"id": "libro", "title": "Libro"}])
+        assert await ids(session, Section) == ["test-1", "test-2"]
+        assert await ids(session, Concept) == ["test-ser", "test-estar"]
+        assert await ids(session, Exercise) == ["test-ser-e1", "test-estar-e1"]
+        assert await ids(session, Item) == ["test-ser-e1-1", "test-ser-e1-2", "test-estar-e1-1"]
+        assert await ids(session, WordGroup) == ["voc-test-1", "voc-test-2"]
 
-        first_exercise = await session.get(Exercise, "test-p1-1")
-        assert (first_exercise.lesson_id, first_exercise.word_bank, first_exercise.example) == ("test-1.1", ["soy", "eres"], None)
-        first = await session.get(Item, "test-p1-1-1")
-        assert (first.text, first.answers, first.options) == ("Yo ___ Ana y tú ___ Luis.", [["soy"], ["eres"]], None)
+        second = await session.get(Concept, "test-estar")
+        assert (second.section_id, second.level_basis, second.word_ids) == ("test-2", {"by": "ours"}, ["test-estar-w"])
+        assert (second.rules[0]["id"], second.errors, second.found_in) == ("test-estar-1", None, None)
+        first = await session.get(Exercise, "test-ser-e1")
+        assert (first.concept_id, first.instruction, first.instruction_en) == ("test-ser", "Completa.", "Complete.")
+        assert (await session.get(Item, "test-ser-e1-2")).gaps == [
+            {"answers": ["soy"], "rules": ["test-ser-1"], "options": ["soy", "es"]}]
 
+    run_in_database(check)
+
+
+def test_a_gap_practises_the_concepts_of_its_rules(run_in_database):
+    async def check(session) -> None:
+        await load(session)
         targets = await session.execute(
             select(ItemTarget.item_id, ItemTarget.gap, ItemTarget.position, ItemTarget.concept_id)
-            .where(ItemTarget.item_id.like("test-%")).order_by(ItemTarget.item_id, ItemTarget.gap, ItemTarget.position))
+            .join(Item).order_by(Item.position, ItemTarget.gap, ItemTarget.position))
         assert [tuple(row) for row in targets] == [
-            ("test-p1-1-1", 0, 0, "test-ser"),
-            ("test-p1-1-2", 0, 0, "test-ser"),
-            ("test-p2-1-1", 0, 0, "test-estar"),
-            ("test-p2-1-1", 0, 1, "test-ser"),
+            ("test-ser-e1-1", 0, 0, "test-ser"),
+            ("test-ser-e1-2", 0, 0, "test-ser"),
+            ("test-estar-e1-1", 0, 0, "test-estar"),
+            ("test-estar-e1-1", 0, 1, "test-ser"),
         ]
 
     run_in_database(check)
 
 
-def test_words_belong_to_the_lesson_that_lists_them_first(run_in_database):
+def test_phrases_are_marked(run_in_database):
     async def check(session) -> None:
-        await load_textbook(session, BOOK, "v1")
-        words = await session.execute(select(Word.id, Word.es, Word.en, Word.lesson_id).where(Word.id.like("test-%"))
-                                      .order_by(Word.position))
+        phrase = word("test-cine", "ir al cine", "to go to the cinema") | {"phrase": True}
+        await load(session, model(section("test-1", [concept("test-ser")], words=[word("test-ir", "ir", "to go"), phrase])))
+        assert [(row.id, row.phrase) for row in await session.scalars(select(Word).where(Word.active).order_by(Word.position))] == [
+            ("test-ir", False), ("test-cine", True), ("test-ser-w", False)]
+
+    run_in_database(check)
+
+
+def test_words_belong_to_the_section_that_lists_them_first(run_in_database):
+    async def check(session) -> None:
+        await load(session)
+        words = await session.execute(select(Word.id, Word.es, Word.en, Word.section_id).order_by(Word.position))
         assert [tuple(word) for word in words] == [
-            ("test-ser-w", "ser", "to be", "test-1.1"),
-            ("test-w", "aquí", "here", "test-1.2"),
-            ("test-estar-w", "ser", "to be", "test-1.2"),
+            ("test-ser-w", "ser", "to be", "test-1"),
+            ("test-w", "aquí", "here", "test-2"),
+            ("test-estar-w", "ser", "to be", "test-2"),
         ]
+        assert (await session.get(WordGroup, "voc-test-2")).word_ids == ["test-w", "test-ser-w"]
 
     run_in_database(check)
 
 
-def test_words_are_linked_to_their_lines(run_in_database):
+def test_loading_again_replaces_what_was_there(run_in_database):
     async def check(session) -> None:
-        async def links() -> list[tuple]:
-            rows = await session.execute(select(ItemWord.item_id, ItemWord.word_id).where(ItemWord.item_id.like("test-%"))
-                                         .order_by(ItemWord.item_id, ItemWord.word_id))
-            return [tuple(row) for row in rows]
+        await load(session)
 
-        await load_textbook(session, BOOK, "v1")
-        assert await links() == [("test-p1-1-1", "test-ser-w"), ("test-p2-1-1", "test-ser-w"), ("test-p2-1-1", "test-w")]
+        changed = deepcopy(MODEL)
+        first, second = changed["sections"]
+        first["concepts"][0]["exercises"][0]["items"][1]["text"] = "Yo ___ alta."
+        second["concepts"], second["vocabulary"] = [], []
+        await load(session, changed, "v2")
 
-        changed = deepcopy(BOOK)
-        second = changed["units"][0]["lessons"][1]
-        second["exercises"][0]["items"][0]["words"] = ["test-ser-w"]
-        second["vocabulary"] = []
-        await load_textbook(session, changed, "v2")
-        assert await links() == [("test-p1-1-1", "test-ser-w"), ("test-p2-1-1", "test-ser-w")]
-        assert (await session.get(Word, "test-w", populate_existing=True)).active is False  # kept for learners who met it
+        assert (await session.get(Item, "test-ser-e1-2", populate_existing=True)).text == "Yo ___ alta."
+        assert await ids(session, Item) == ["test-ser-e1-1", "test-ser-e1-2"]
+        assert list(await session.scalars(select(ItemWord.word_id))) == ["test-ser-w"]
+        assert await ids(session, Concept, ~Concept.active) == ["test-estar"]  # kept for learners who practised it
+        assert await ids(session, Word, ~Word.active) == ["test-w", "test-estar-w"]  # and for those who met them
+        assert set(await session.scalars(select(Version.file_hash))) == {"v1", "v2"}
 
-    run_in_database(check)
-
-
-def test_loading_again_updates_changes_and_switches_off_what_was_removed(run_in_database):
-    async def check(session) -> None:
-        await load_textbook(session, BOOK, "v1")
-
-        changed = deepcopy(BOOK)
-        lessons = changed["units"][0]["lessons"]
-        lessons[0]["exercises"][0]["items"][1]["text"] = "Yo ___ alta."
-        lessons[1]["exercises"] = []
-        await load_textbook(session, changed, "v2")
-
-        assert (await session.get(Book, "test", populate_existing=True)).file_hash == "v2"
-        assert (await session.get(Item, "test-p1-1-2", populate_existing=True)).text == "Yo ___ alta."
-        assert await ids(session, Item, Item.id, Item.active) == ["test-p1-1-1", "test-p1-1-2"]
-        assert await ids(session, Item, Item.id, ~Item.active) == ["test-p2-1-1"]
-        assert await ids(session, Exercise, Exercise.id, ~Exercise.active) == ["test-p2-1"]
-
-        await load_textbook(session, BOOK, "v1")  # what comes back is switched on again
-        assert await ids(session, Item, Item.id, Item.active) == ["test-p1-1-1", "test-p1-1-2", "test-p2-1-1"]
+        await load(session)  # what comes back is switched on again
+        assert await ids(session, Concept, Concept.active) == ["test-ser", "test-estar"]
+        assert len(await ids(session, Item)) == 3
 
     run_in_database(check)

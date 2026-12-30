@@ -14,10 +14,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.checking.check_answer import check_gap
-from app.domain.tables import Book, Concept, Exercise, Item, ItemTarget, ItemWord, Lesson
 from app.learner import bkt, words
 from app.learner.mastery import new_mastery, practised
-from app.learner.tables import Attempt, Evidence, Learner, Mastery, PracticeExercise, PracticeLine
+from app.learner.tables import Attempt, Evidence, Learner, Mastery, PracticeExercise
+from app.tutor.next_exercise import lines_of
 
 log = structlog.get_logger()
 
@@ -41,33 +41,23 @@ async def submit_answers(
     if exercise.finished_at:  # sent twice, for example after a lost connection
         return exercise
 
-    lines = (await session.execute(
-        select(Item, Exercise.word_bank, Book.file_hash)
-        .join(PracticeLine, PracticeLine.item_id == Item.id)
-        .join(Exercise, Item.exercise_id == Exercise.id)
-        .join(Lesson, Exercise.lesson_id == Lesson.id).join(Book, Lesson.book_id == Book.id)
-        .where(PracticeLine.exercise_id == exercise.id).order_by(PracticeLine.position)
-    )).all()
-    if [len(line) for line in answers] != [len(item.answers) for item, _, _ in lines]:
+    lines = await lines_of(session, exercise)
+    if [len(line) for line in answers] != [len(line.answers) for line in lines]:
         raise DoesNotFit
-    item_ids = [item.id for item, _, _ in lines]
-    concepts = await main_concepts(session, item_ids)
 
     verdicts = []
     evidence: dict[str, list[Evidence]] = defaultdict(list)  # by concept
-    for (item, word_bank, file_hash), typed in zip(lines, answers):
-        choices = item.options or word_bank or []
-        results = [check_gap(answer, accepted, choices) for answer, accepted in zip(typed, item.answers)]
-        attempt = Attempt(id=uuid4(), learner_id=learner_id, exercise_id=exercise.id, item_id=item.id, answers=list(typed),
-                          results=[asdict(result) for result in results], domain_version=file_hash)
+    for position, (line, typed) in enumerate(zip(lines, answers)):
+        results = [check_gap(answer, accepted, line.choices) for answer, accepted in zip(typed, line.answers)]
+        attempt = Attempt(id=uuid4(), learner_id=learner_id, exercise_id=exercise.id, position=position, answers=list(typed),
+                          results=[asdict(result) for result in results])
         session.add(attempt)
-        for gap, result in enumerate(results):
+        for gap, (result, concept_id) in enumerate(zip(results, line.concept_ids)):
             verdicts.append(result.verdict)
-            concept_id = concepts.get((item.id, gap))
             if concept_id and result.verdict != "unsure":
                 evidence[concept_id].append(Evidence(
                     attempt_id=attempt.id, learner_id=learner_id, concept_id=concept_id, gap=gap,
-                    correct=result.verdict == "right", guess=bkt.guess_chance(item.answers[gap], choices),
+                    correct=result.verdict == "right", guess=bkt.guess_chance(line.answers[gap], line.choices),
                     params_version=bkt.VERSION))
     exercise.finished_at = datetime.now(UTC)
     await session.flush()  # the attempts first, because evidence refers to them
@@ -77,7 +67,7 @@ async def submit_answers(
     for concept_id, gaps in evidence.items():
         await save_evidence(session, learner_id, concept_id, gaps)
 
-    in_lines = Counter(await session.scalars(select(ItemWord.word_id).where(ItemWord.item_id.in_(item_ids))))
+    in_lines = Counter(word_id for line in lines for word_id in line.word_ids)
     new = await words.meet(session, learner_id, exercise.id, in_lines, exercise.finished_at)
     log.info("words_met", words=len(in_lines), new=new)
     await session.commit()
@@ -96,12 +86,3 @@ async def save_evidence(session: AsyncSession, learner_id: int, concept_id: str,
     session.add_all(gaps)
     log.info("mastery_updated", concept=concept_id, before=round(gaps[0].p_before, 3), after=round(gaps[-1].p_after, 3),
              mastered=mastery.mastered_at is not None, review=str(mastery.review_due or ""))
-
-
-async def main_concepts(session: AsyncSession, item_ids: list[str]) -> dict[tuple[str, int], str]:
-    """The tracked concept that each gap counts for. Gaps that practise only vocabulary have none."""
-    return {(item_id, gap): concept_id for item_id, gap, concept_id in await session.execute(
-        select(ItemTarget.item_id, ItemTarget.gap, ItemTarget.concept_id)
-        .join(Concept, ItemTarget.concept_id == Concept.id)
-        .where(ItemTarget.item_id.in_(item_ids), ItemTarget.position == 0, Concept.tracked)
-    )}

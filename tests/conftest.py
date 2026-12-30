@@ -5,22 +5,26 @@ import os
 from collections.abc import AsyncIterator
 
 import asyncpg
+import httpx2
 import pytest
 from alembic import command
 from alembic.config import Config
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
-from sqlalchemy import make_url
+from pydantic_ai.providers.openrouter import OpenRouterProvider
+from sqlalchemy import make_url, text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
-DEV_URL = make_url(os.environ["DATABASE_URL"])
-TEST_URL = DEV_URL.set(database="its_test")
-os.environ["DATABASE_URL"] = TEST_URL.render_as_string(hide_password=False)  # before app reads its settings
+DEV_URL = make_url(os.environ["OWNER_DATABASE_URL"])
+for name in ("DATABASE_URL", "OWNER_DATABASE_URL"):  # before app reads its settings
+    os.environ[name] = make_url(os.environ[name]).set(database="its_test").render_as_string(hide_password=False)
+os.environ.pop("OPENROUTER_API_KEY", None)  # so that no test can call a real model
 
 from app.config import settings  # noqa: E402
 from app.database import get_session  # noqa: E402
+from app.llm import ask  # noqa: E402
 from app.main import app  # noqa: E402
-from helpers import ADMIN_KEY  # noqa: E402
+from helpers import ADMIN_KEY, FakeOpenRouter  # noqa: E402
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -41,7 +45,7 @@ def run_in_database():
 
     def run(check) -> None:
         async def main() -> None:
-            engine = create_async_engine(settings.database_url)
+            engine = create_async_engine(settings.owner_database_url)
             try:
                 async with engine.connect() as connection:
                     transaction = await connection.begin()
@@ -58,7 +62,9 @@ def run_in_database():
 
 @pytest.fixture
 def run_with_api(run_in_database, monkeypatch):
-    """Like run_in_database, with a client that calls the API on the same database. The admin key is ADMIN_KEY."""
+    """Like run_in_database, with a client that calls the API on the same database. The admin key is ADMIN_KEY.
+
+    Requests run as its_app, so the database guards them as in production. The checks of the test see everything."""
     monkeypatch.setattr(settings, "admin_key", SecretStr(ADMIN_KEY))
 
     def run(check) -> None:
@@ -66,8 +72,12 @@ def run_with_api(run_in_database, monkeypatch):
             connection = await session.connection()
 
             async def session_for_request() -> AsyncIterator[AsyncSession]:
-                async with new_session(connection) as request_session:
-                    yield request_session
+                await connection.execute(text("SET ROLE its_app"))
+                try:
+                    async with new_session(connection) as request_session:
+                        yield request_session
+                finally:
+                    await connection.execute(text("RESET ROLE"))
 
             app.dependency_overrides[get_session] = session_for_request
             try:
@@ -79,6 +89,16 @@ def run_with_api(run_in_database, monkeypatch):
         run_in_database(with_client)
 
     return run
+
+
+@pytest.fixture
+def openrouter(monkeypatch) -> FakeOpenRouter:
+    """Put what it should answer in replies."""
+    fake = FakeOpenRouter()
+    monkeypatch.setattr(settings, "openrouter_api_key", SecretStr("test-key"))
+    monkeypatch.setattr(ask, "OpenRouterProvider", lambda api_key: OpenRouterProvider(
+        api_key=api_key, http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(fake.answer))))
+    return fake
 
 
 def new_session(connection) -> AsyncSession:

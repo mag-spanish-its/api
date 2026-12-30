@@ -4,7 +4,8 @@ services:
     build: .
     command: sh -c "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --reload-dir app"
     environment:
-      DATABASE_URL: postgresql+asyncpg://its:its@db:5432/its
+      DATABASE_URL: postgresql+asyncpg://its_app:its_app@db:5432/its # made by a migration, sees one learner at a time
+      OWNER_DATABASE_URL: postgresql+asyncpg://its:its@db:5432/its # for migrations and loading the book
       WATCHFILES_FORCE_POLLING: "true" # reload on save also works on Windows
       COOKIE_SECURE: "false" # localhost has no HTTPS
       LOG_JSON: "false"
@@ -17,6 +18,7 @@ services:
     volumes:
       - .:/code
       - ../domain/staging:/textbooks:ro # in the its_app repo
+      - ../raw/kaikki:/kaikki:ro # the dictionary file, see README
     depends_on:
       db:
         condition: service_healthy

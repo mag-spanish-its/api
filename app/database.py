@@ -3,15 +3,39 @@ from datetime import datetime
 from typing import Annotated, Any
 
 from fastapi import Depends
-from sqlalchemy import DateTime, MetaData, Text
+from sqlalchemy import DateTime, MetaData, Text, event, text
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
+from sqlalchemy.orm import Session as SyncSession
 
 from app.config import settings
 
 engine = create_async_engine(settings.database_url, hide_parameters=True)  # errors are logged without the values
 new_session = async_sessionmaker(engine, expire_on_commit=False)
+
+# Whose rows the database gives, besides a learner's id. See "Keeping learners apart" in the README
+LOGIN = "login"  # learners and logins, to find out who is calling
+EVERYONE = "everyone"  # only for the admin
+SET_WHO = text("SELECT set_config('app.who', :who, true)")  # true = until the end of the transaction
+
+
+async def act_as(session: AsyncSession, who: str) -> None:
+    """Until this is called, a session gets no rows about learners at all."""
+    session.info["who"] = who
+    await session.execute(SET_WHO, {"who": who})
+
+
+@event.listens_for(SyncSession, "after_begin")
+def say_who(session: SyncSession, transaction, connection) -> None:
+    connection.execute(SET_WHO, {"who": session.info.get("who", "")})
+
+
+def owner_engine() -> AsyncEngine:
+    """For migrations and loading the domain model, never for requests: the owner of the tables sees every learner."""
+    if settings.owner_database_url is None:
+        raise RuntimeError("OWNER_DATABASE_URL is not set")
+    return create_async_engine(settings.owner_database_url, hide_parameters=True)
 
 
 class Base(DeclarativeBase):
@@ -30,6 +54,7 @@ class Base(DeclarativeBase):
         str: Text,
         datetime: DateTime(timezone=True),
         list[Any]: JSONB(none_as_null=True),
+        dict[str, Any]: JSONB(none_as_null=True),
     }
 
 

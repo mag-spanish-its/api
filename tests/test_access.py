@@ -2,7 +2,7 @@ import re
 from datetime import UTC, datetime, timedelta
 
 from helpers import ADMIN, ADMIN_KEY, create_learner, log_in
-from sqlalchemy import text, update
+from sqlalchemy import func, select, text, update
 
 from app.config import settings
 from app.learner.tables import LoginSession
@@ -125,6 +125,32 @@ def test_logging_out_and_expiry_end_a_login(run_with_api):
         assert (await client.get("/me")).status_code == 401
 
     run_with_api(check)
+
+
+def test_a_new_login_replaces_the_one_of_the_same_browser(run_with_api):
+    async def check(client, session) -> None:
+        first, second = await create_learner(client, "P01"), await create_learner(client, "P02")
+        await log_in(client, first["access_code"])
+        phone = client.cookies["its_session"]
+        client.cookies.clear()  # from here on another browser
+        await log_in(client, first["access_code"])
+        assert await count_logins(session) == 2
+
+        await log_in(client, first["access_code"])
+        await log_in(client, second["access_code"])  # also when somebody else logs in
+        assert await count_logins(session) == 2
+        assert await log_in(client, "AAAA-AAAA-AAAA-AAAA") == 401
+        assert (await client.get("/me")).json()["id"] == second["id"]  # a wrong code does not log anybody out
+
+        client.cookies.clear()
+        client.cookies.set("its_session", phone)
+        assert (await client.get("/me")).json()["id"] == first["id"]  # the phone stays logged in
+
+    run_with_api(check)
+
+
+async def count_logins(session) -> int:
+    return await session.scalar(select(func.count()).select_from(LoginSession))
 
 
 def in_days(learner: dict) -> int:

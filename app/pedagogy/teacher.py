@@ -28,8 +28,8 @@ class ConceptState:
     """One tracked concept and how far the learner is with it."""
 
     id: str
-    lesson: int  # the lesson that teaches it, counted through the whole book
-    lines_from: int | None  # earliest lesson with a line for it that they could get now, None = there is none
+    section: int  # the section that teaches it, counted from 0
+    lines_from: int | None  # earliest section with a line for it that they could get now, None = there is none
     gaps: int = 0  # graded gaps, also those from exercises about other concepts
     exercises: int = 0  # exercises that were about this concept
     last_exercise: date | None = None
@@ -44,7 +44,7 @@ class Given:
 
     kind: Kind
     concept_id: str | None = None  # None for a recap
-    lesson: int = 0  # the lesson of that decision
+    section: int = 0  # the section of that decision
 
 
 @dataclass(frozen=True)
@@ -52,16 +52,16 @@ class Decision:
     kind: Kind
     concept_ids: tuple[str, ...]  # one concept, or several for a recap
     fill_with: tuple[str, ...]  # concepts to use, in this order, when there are not enough lines
-    lesson: int  # use only lines up to this lesson
+    section: int  # use only lines up to this section
     reason: str
     teacher: str = VERSION
 
 
 def choose(concepts: Sequence[ConceptState], recent: Sequence[Given], today: date) -> Decision | None:
-    """concepts in book order; recent = at least the last two exercises, the latest at the end.
+    """concepts in the order to teach them; recent = at least the last two exercises, the latest at the end.
 
     None = nothing to do today."""
-    reached = recent[-1].lesson if recent else 0  # how far they are; it never goes back
+    reached = recent[-1].section if recent else 0  # how far they are; it never goes back
     due = [c for c in mastered(concepts) if c.review_due <= today]
 
     worth_it = len(due) >= RECAP_FROM or (due and due[0].review_due + RECAP_LATE <= today)
@@ -69,33 +69,33 @@ def choose(concepts: Sequence[ConceptState], recent: Sequence[Given], today: dat
         return recap(due, concepts, reached)
 
     last = recent[-1].concept_id if recent else None
-    for lesson in range(reached, max(reached, last_lesson(concepts)) + 1):
-        ready = [c for c in concepts if not c.mastered and has_lines(c, lesson)]
-        new = [c for c in ready if not c.exercises and c.lesson <= lesson]
+    for section in range(reached, max(reached, last_section(concepts)) + 1):
+        ready = [c for c in concepts if not c.mastered and has_lines(c, section)]
+        new = [c for c in ready if not c.exercises and c.section <= section]
         in_progress = [c for c in ready if c.exercises and not is_resting(c, today)]
         if new and len(in_progress) < IN_PROGRESS:
-            return about("new", new[0], concepts, lesson, f"next in the book, {len(in_progress)} others in progress")
+            return about("new", new[0], concepts, section, f"next topic, {len(in_progress)} others in progress")
         if others := [c for c in in_progress if c.id != last]:
             weakest = min(others, key=lambda c: c.p_known)
-            return about("practise", weakest, concepts, lesson,
+            return about("practise", weakest, concepts, section,
                          f"lowest mastery in progress ({weakest.p_known:.2f}), not the one they just did")
 
-    # The end of the book.
+    # The end of the last section.
     if in_progress:
-        return about("practise", in_progress[0], concepts, lesson,
+        return about("practise", in_progress[0], concepts, section,
                      f"the only one left in progress ({in_progress[0].p_known:.2f})")
-    return recap(due, concepts, lesson) if due else None
+    return recap(due, concepts, section) if due else None
 
 
-def recap(due: list[ConceptState], concepts: Sequence[ConceptState], lesson: int) -> Decision:
+def recap(due: list[ConceptState], concepts: Sequence[ConceptState], section: int) -> Decision:
     chosen = tuple(c.id for c in due[:RECAP_CONCEPTS])
     fill_with = tuple(c.id for c in [*mastered(concepts), *practised(concepts)] if c.id not in chosen)
-    return Decision("recap", chosen, fill_with, lesson, f"{len(due)} due for revision, the oldest since {due[0].review_due}")
+    return Decision("recap", chosen, fill_with, section, f"{len(due)} due for revision, the oldest since {due[0].review_due}")
 
 
-def about(kind: Kind, concept: ConceptState, concepts: Sequence[ConceptState], lesson: int, why: str) -> Decision:
+def about(kind: Kind, concept: ConceptState, concepts: Sequence[ConceptState], section: int, why: str) -> Decision:
     fill_with = tuple(c.id for c in [*practised(concepts), *mastered(concepts)] if c.id != concept.id)
-    return Decision(kind, (concept.id,), fill_with, lesson, why)
+    return Decision(kind, (concept.id,), fill_with, section, why)
 
 
 def mastered(concepts: Sequence[ConceptState]) -> list[ConceptState]:
@@ -113,9 +113,9 @@ def is_resting(concept: ConceptState, today: date) -> bool:
     return concept.exercises % REST_AFTER == 0 and today < concept.last_exercise + REST
 
 
-def has_lines(concept: ConceptState, lesson: int) -> bool:
-    return concept.lines_from is not None and concept.lines_from <= lesson
+def has_lines(concept: ConceptState, section: int) -> bool:
+    return concept.lines_from is not None and concept.lines_from <= section
 
 
-def last_lesson(concepts: Sequence[ConceptState]) -> int:
-    return max((max(c.lesson, c.lines_from or 0) for c in concepts), default=0)
+def last_section(concepts: Sequence[ConceptState]) -> int:
+    return max((max(c.section, c.lines_from or 0) for c in concepts), default=0)

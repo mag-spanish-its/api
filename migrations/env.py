@@ -4,9 +4,12 @@ import asyncio
 
 from alembic import context
 
-import app.domain.tables  # noqa: F401  registers the tables on Base
+import app.domain.dictionary  # noqa: F401  registers the tables on Base
+import app.domain.tables  # noqa: F401
 import app.learner.tables  # noqa: F401
-from app.database import Base, engine
+import app.llm.tables  # noqa: F401
+import app.tutor.settings  # noqa: F401
+from app.database import Base, owner_engine
 from app.logs import set_up_logging
 
 
@@ -26,6 +29,7 @@ def migrate(connection) -> None:
 
 
 async def main() -> None:
+    engine = owner_engine()
     async with engine.connect() as connection:
         await connection.run_sync(migrate)
     await engine.dispose()

@@ -14,7 +14,7 @@ from sqlalchemy import select
 
 from app.access.codes import hash_token
 from app.config import settings
-from app.database import Session
+from app.database import EVERYONE, LOGIN, Session, act_as
 from app.learner.tables import Learner, LoginSession
 
 COOKIE = "its_session"
@@ -26,15 +26,18 @@ login_cookie = APIKeyCookie(name=COOKIE, scheme_name="Login cookie", auto_error=
                             description="Set by POST /login, nothing to fill in here.")
 
 
-async def require_admin(key: Annotated[str | None, Security(admin_header)]) -> None:
+async def require_admin(key: Annotated[str | None, Security(admin_header)], session: Session) -> None:
     expected = settings.admin_key
     if expected is None or key is None or not secrets.compare_digest(key.encode(), expected.get_secret_value().encode()):
         log.warning("admin_refused")
         raise HTTPException(401, "Admin key missing or wrong")
+    await act_as(session, EVERYONE)
 
 
 async def get_current_learner(token: Annotated[str | None, Security(login_cookie)], session: Session) -> Learner:
     now = datetime.now(UTC)
+    if token:
+        await act_as(session, LOGIN)
     learner = token and await session.scalar(
         select(Learner)
         .join(LoginSession)
@@ -44,6 +47,7 @@ async def get_current_learner(token: Annotated[str | None, Security(login_cookie
     if not learner:
         raise HTTPException(401, "Not logged in")
     structlog.contextvars.bind_contextvars(learner=learner.id)
+    await act_as(session, str(learner.id))  # from here on the database gives nothing of anybody else
     learner.last_active_at = now
     await session.commit()
     return learner

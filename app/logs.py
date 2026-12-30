@@ -72,7 +72,8 @@ def set_up_logging() -> None:
         logging.getLogger(name).propagate = True
     access = logging.getLogger("uvicorn.access")  # replaced by request_finished
     access.handlers, access.propagate = [], False
-    logging.getLogger("httpx").setLevel(logging.WARNING)  # logs full addresses, which can contain API keys
+    for name in ("httpx", "httpx2", "openai"):  # log full addresses, which can contain API keys
+        logging.getLogger(name).setLevel(logging.WARNING)
 
 
 class RequestLog:

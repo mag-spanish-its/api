@@ -10,16 +10,16 @@ TODAY = date(2027, 1, 15)
 DAY = timedelta(days=1)
 
 
-def untouched(id, lesson=0, lines_from=0):
-    return ConceptState(id, lesson, lines_from)
+def untouched(id, section=0, lines_from=0):
+    return ConceptState(id, section, lines_from)
 
 
-def in_progress(id, p_known=0.5, lesson=0, lines_from=0, exercises=1, last=TODAY):
-    return ConceptState(id, lesson, lines_from, gaps=5, exercises=exercises, last_exercise=last, p_known=p_known)
+def in_progress(id, p_known=0.5, section=0, lines_from=0, exercises=1, last=TODAY):
+    return ConceptState(id, section, lines_from, gaps=5, exercises=exercises, last_exercise=last, p_known=p_known)
 
 
-def mastered(id, due, lesson=0):
-    return ConceptState(id, lesson, 0, gaps=10, exercises=2, last_exercise=TODAY - DAY, p_known=0.98, mastered=True,
+def mastered(id, due, section=0):
+    return ConceptState(id, section, 0, gaps=10, exercises=2, last_exercise=TODAY - DAY, p_known=0.98, mastered=True,
                         review_due=due)
 
 
@@ -27,10 +27,10 @@ def what(decision):
     return decision.kind, decision.concept_ids
 
 
-def test_the_first_exercise_is_the_first_concept_of_the_book():
+def test_the_first_exercise_is_the_first_concept():
     decision = choose([untouched("a"), untouched("b")], [], TODAY)
     assert what(decision) == ("new", ("a",))
-    assert (decision.lesson, decision.fill_with, decision.teacher) == (0, (), "teacher-1")
+    assert (decision.section, decision.fill_with, decision.teacher) == (0, (), "teacher-1")
 
 
 def test_new_concepts_come_until_three_are_in_progress():
@@ -46,11 +46,11 @@ def test_the_weakest_concept_is_practised_but_not_twice_in_a_row():
     assert what(choose(concepts, [Given("practise", "b")], TODAY)) == ("practise", ("c",))
 
 
-def test_the_next_lesson_waits_until_this_one_is_done():
-    later = untouched("later", lesson=1, lines_from=1)
+def test_the_next_section_waits_until_this_one_is_done():
+    later = untouched("later", section=1, lines_from=1)
     assert what(choose([in_progress("a"), later], [], TODAY)) == ("practise", ("a",))
     decision = choose([mastered("a", TODAY + DAY), later], [], TODAY)
-    assert (what(decision), decision.lesson) == (("new", ("later",)), 1)
+    assert (what(decision), decision.section) == (("new", ("later",)), 1)
     # only the concept they just did is left: go on instead of repeating it
     assert what(choose([in_progress("a"), later], [Given("practise", "a")], TODAY)) == ("new", ("later",))
 
@@ -60,8 +60,8 @@ def test_a_concept_without_lines_does_not_block_anything():
     assert what(choose([*no_lines, untouched("d")], [], TODAY)) == ("new", ("d",))
 
 
-def test_lines_of_later_lessons_have_to_wait():
-    concepts = [untouched("a", lesson=0, lines_from=2), untouched("b", lesson=1, lines_from=1)]
+def test_lines_of_later_sections_have_to_wait():
+    concepts = [untouched("a", section=0, lines_from=2), untouched("b", section=1, lines_from=1)]
     assert what(choose(concepts, [], TODAY)) == ("new", ("b",))
 
 
@@ -81,12 +81,12 @@ def test_a_recap_waits_for_three_concepts_but_not_longer_than_two_days():
     assert what(choose([mastered("a", TODAY - 2 * DAY), *others], [], TODAY)) == ("recap", ("a",))
 
 
-def test_a_learner_never_goes_back_to_an_earlier_lesson():
-    """Some concepts only have lines in a later lesson, so their reviews need those lessons too."""
+def test_a_learner_never_goes_back_to_an_earlier_section():
+    """Some concepts only have lines in a later section, so their reviews need those sections too."""
     concepts = [mastered("a", TODAY - 2 * DAY), in_progress("b")]
-    practise, recap = Given("practise", "b", lesson=2), Given("recap", lesson=2)
-    assert (choose(concepts, [practise], TODAY).kind, choose(concepts, [practise], TODAY).lesson) == ("recap", 2)
-    assert (choose(concepts, [recap], TODAY).kind, choose(concepts, [recap], TODAY).lesson) == ("practise", 2)
+    practise, recap = Given("practise", "b", section=2), Given("recap", section=2)
+    assert (choose(concepts, [practise], TODAY).kind, choose(concepts, [practise], TODAY).section) == ("recap", 2)
+    assert (choose(concepts, [recap], TODAY).kind, choose(concepts, [recap], TODAY).section) == ("practise", 2)
 
 
 def test_a_recap_has_at_most_five_concepts():
@@ -109,7 +109,7 @@ def test_a_concept_that_stays_hard_rests_for_a_week():
 
 def test_short_exercises_are_filled_with_what_was_practised_before():
     concepts = [in_progress("a", 0.2), in_progress("b", 0.6), in_progress("c", 0.4), mastered("d", TODAY + 5 * DAY),
-                mastered("e", TODAY + DAY), untouched("f", lesson=3)]
+                mastered("e", TODAY + DAY), untouched("f", section=3)]
     assert choose(concepts, [], TODAY).fill_with == ("c", "b", "e", "d")
 
 
@@ -128,7 +128,7 @@ def test_every_decision_explains_itself():
 
 @pytest.mark.parametrize("chance_right", [1.0, 0.8])
 def test_a_simulated_learner_gets_through_the_course(chance_right):
-    """12 concepts in 6 lessons with as many lines as needed, 5 exercises a day."""
+    """12 concepts in 6 sections with as many lines as needed, 5 exercises a day."""
     dice = random.Random(1)
     concepts = [ConceptState(f"c{n}", n // 2, n // 2) for n in range(12)]
     step, given, today = {}, [], TODAY
@@ -144,7 +144,7 @@ def test_a_simulated_learner_gets_through_the_course(chance_right):
             assert sum(not c.exercises % 4 == 0 for c in in_progress) < 3  # the others are resting
         if target and any(not c.exercises and not c.mastered for c in concepts):
             assert not given or target != given[-1].concept_id
-        given.append(Given(decision.kind, target, decision.lesson))
+        given.append(Given(decision.kind, target, decision.section))
         for id in decision.concept_ids:
             place = next(n for n, c in enumerate(concepts) if c.id == id)
             c, p_known, right = concepts[place], concepts[place].p_known, True
@@ -155,7 +155,7 @@ def test_a_simulated_learner_gets_through_the_course(chance_right):
             done = bkt.is_mastered(p_known, gaps, max(exercises, 1))
             if done:
                 step[id], due = reviews.after(step[id], c.review_due, right, today) if c.mastered else reviews.first(today)
-            concepts[place] = ConceptState(id, c.lesson, c.lines_from, gaps, exercises, today, p_known, done,
+            concepts[place] = ConceptState(id, c.section, c.lines_from, gaps, exercises, today, p_known, done,
                                            due if done else None)
     assert sum(c.mastered for c in concepts) >= 11
     assert {"new", "practise", "recap"} == {exercise.kind for exercise in given}

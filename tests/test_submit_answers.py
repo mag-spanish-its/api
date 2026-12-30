@@ -1,28 +1,29 @@
 from datetime import date, timedelta
 
-from helpers import book, concept, exercise, item, lesson, start
+from helpers import concept, exercise, item, model, section, start
 from sqlalchemy import func, select
 
 from app.learner import bkt
-from app.learner.tables import Attempt, Evidence, Mastery, PracticeExercise
+from app.learner.tables import Attempt, Evidence, Mastery, PracticeExercise, PracticeLine
 
 LONG = "Mi gato duerme en la cocina."
 
 
-BOOK = book(lesson([concept("test-a"), concept("test-b")], [
-    exercise("p1-1", [
-        item("p1-1-1", "Yo ___ y tú ___.", [["soy"], ["eres"]], [["test-a"], ["test-b"]]),
-        item("p1-1-2", "Escribe: ___", [[LONG]], [["test-a"]]),
-        item("p1-1-3", "Hablo ___.", [["inglés"]], [["test-a"]]),
-        item("p1-1-4", "Vocabulario ___ ___.", [["mesa"], ["soy"]], [[], ["test-a"]])]),
-    exercise("p1-2", [item("p1-2-1", "___ libro", [["el"]], [["test-b"]])], word_bank=["el", "la", "los", "las"]),
-    exercise("p1-3", [item(f"p1-3-{n}", "Yo ___.", [["soy"]], [["test-a"]]) for n in range(1, 4)]),
+MODEL = model(section("test-1", [
+    concept("test-a", exercise("test-p1-1", [
+        item("test-p1-1-1", "Yo ___ y tú ___.", [["soy"], ["eres"]], [["test-a"], ["test-b"]]),
+        item("test-p1-1-2", "Escribe: ___", [[LONG]], [["test-a"]]),
+        item("test-p1-1-3", "Hablo ___.", [["inglés"]], [["test-a"]]),
+        item("test-p1-1-4", "Vocabulario ___ ___.", [["mesa"], ["soy"]], [[], ["test-a"]])]),
+            exercise("test-p1-3", [item(f"test-p1-3-{n}", "Yo ___.", [["soy"]], [["test-a"]]) for n in range(1, 4)])),
+    concept("test-b", exercise("test-p1-2", [
+        item("test-p1-2-1", "___ libro", [["el"]], [["test-b"]], options=["el", "la", "los", "las"])])),
 ]))
 
 
 async def first_exercise(client, session, label="P01") -> dict:
     """The first exercise of a new learner: the four lines of p1-1 and one of p1-3."""
-    await start(client, session, BOOK, label)
+    await start(client, session, MODEL, label)
     return (await client.get("/exercises/next")).json()
 
 
@@ -51,7 +52,7 @@ def test_every_gap_is_checked(run_with_api):
         assert lines["test-p1-1-1"] == {
             "id": "test-p1-1-1", "text": "Yo ___ y tú ___.", "text_en": "English",
             "gaps": [{"typed": "soy", "verdict": "right", "expected": "soy", "issues": []},
-                     {"typed": "es", "verdict": "wrong", "expected": "eres", "issues": []}]}
+                     {"typed": "es", "verdict": "wrong", "expected": "eres", "issues": []}], "words": []}
         assert lines["test-p1-1-2"]["gaps"][0]["verdict"] == "unsure"
         assert lines["test-p1-1-3"]["gaps"] == [
             {"typed": "Ingles", "verdict": "right", "expected": "inglés",
@@ -81,16 +82,16 @@ def test_mastery_changes_by_concept(run_with_api):
 def test_everything_is_saved_as_typed_and_traceable(run_with_api):
     async def check(client, session) -> None:
         given, _ = await first_result(client, session)
-        attempt = await session.scalar(select(Attempt).where(Attempt.item_id == "test-p1-1-4"))
+        attempt = await session.scalar(select(Attempt).join(PracticeLine).where(PracticeLine.item_id == "test-p1-1-4"))
         assert attempt.answers == ["silla", " Soy "]
         assert [gap["verdict"] for gap in attempt.results] == ["wrong", "right"]
         assert attempt.results[0]["checker"] == "check-1"
-        assert (attempt.exercise_id, attempt.domain_version) == (given["id"], "v1")
+        assert attempt.exercise_id == given["id"]
 
         evidence = list(await session.scalars(select(Evidence).where(Evidence.attempt_id == attempt.id)))
         assert [(e.gap, e.concept_id, e.correct, e.guess, e.params_version) for e in evidence] == [
             (1, "test-a", True, 0.10, "bkt-1")]  # the first gap practises only vocabulary
-        unsure = await session.scalar(select(Attempt.id).where(Attempt.item_id == "test-p1-1-2"))
+        unsure = await session.scalar(select(Attempt.id).join(PracticeLine).where(PracticeLine.item_id == "test-p1-1-2"))
         assert await session.scalar(select(func.count()).where(Evidence.attempt_id == unsure)) == 0
 
     run_with_api(check)

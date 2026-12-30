@@ -1,3 +1,4 @@
+from dataclasses import asdict
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Response
@@ -7,9 +8,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.access.callers import CurrentLearner
 from app.database import Session
-from app.domain.tables import Concept, Exercise, Item, Word
-from app.learner.tables import Attempt, Evidence, LearnerWord, Mastery, PracticeExercise, PracticeLine
+from app.domain.hover import translate
+from app.domain.tables import Concept, Word
+from app.generation.lines import Line
+from app.learner.tables import Attempt, Evidence, LearnerWord, Mastery, PracticeExercise
 from app.tutor import next_exercise
+from app.tutor.explain_mistake import NothingToExplain, explain_mistake
 from app.tutor.submit_answers import DoesNotFit, NotFound, submit_answers
 
 router = APIRouter(tags=["practice"])
@@ -23,13 +27,22 @@ class ConceptOut(BaseModel):
     explanation_en: str | None
 
 
+class HoverWord(BaseModel):
+    """What to show when the learner points at text[start:end]."""
+
+    start: int
+    end: int
+    en: str
+    entry_id: str  # to open it: GET /dictionary/{entry_id}
+
+
 class LineOut(BaseModel):
-    """One sentence or question. Lines can come from different book exercises, so each has its own instruction.
+    """One sentence or question. Lines can come from different exercises, so each has its own instruction.
 
     Never add the answers or text_en here: they give the answer away.
     """
 
-    id: str
+    id: str | None  # of the line in the domain model; empty when a model wrote it
     type: str
     instruction: str
     instruction_en: str
@@ -39,20 +52,26 @@ class LineOut(BaseModel):
     options: list[str] | None
     text: str  # gaps are written as ___
     gaps: int  # how many answers to send
+    words: list[HoverWord]  # single words of the text that have a translation
 
 
 class ExerciseOut(BaseModel):
     id: int
     kind: str  # new, practise or recap
     reason: str
+    generator: str  # what made it: saved-2, llm-1 or llm_examples-2
     concepts: list[ConceptOut]
     lines: list[LineOut]
 
 
-@router.get("/exercises/next", responses={204: {"description": "Nothing to do today"}})
+@router.get("/exercises/next", responses={204: {"description": "Nothing to do today"},
+                                          503: {"description": "Could not make an exercise, try again"}})
 async def get_next_exercise(learner: CurrentLearner, session: Session) -> ExerciseOut:
-    """The next exercise. You get the same one again until it is finished."""
-    exercise = await next_exercise.get_next_exercise(session, learner.id)
+    """The next exercise. You get the same one again until it is finished. When a model writes it, this can take a minute."""
+    try:
+        exercise = await next_exercise.get_next_exercise(session, learner.id)
+    except next_exercise.NoExercise:
+        raise HTTPException(503, "No exercise could be made right now, try again") from None
     return await show(session, exercise) if exercise else Response(status_code=204)
 
 
@@ -76,10 +95,11 @@ class GapResult(BaseModel):
 
 
 class LineResult(BaseModel):
-    id: str
+    id: str | None
     text: str
     text_en: str
     gaps: list[GapResult]
+    words: list[HoverWord]
 
 
 class ConceptResult(BaseModel):
@@ -118,35 +138,49 @@ async def answer_exercise(exercise_id: int, submitted: Answers, learner: Current
     return await show_result(session, exercise)
 
 
+class ExplanationOut(BaseModel):
+    text: str  # Spanish words can stand between *asterisks*
+    explainer: str  # what made it: topic-1, explain_llm-1 or explain_llm_domain-2
+
+
+@router.post("/exercises/{exercise_id}/lines/{line}/explanation")
+async def explain_line(exercise_id: int, line: int, learner: CurrentLearner, session: Session) -> ExplanationOut:
+    """Why the answer to a line was wrong. Lines are counted from 0. Asking again gives the same text.
+
+    When a model writes it, this can take a minute."""
+    try:
+        explanation = await explain_mistake(session, learner.id, exercise_id, line)
+    except NotFound:
+        raise HTTPException(404, "You have not answered such a line") from None
+    except NothingToExplain:
+        raise HTTPException(409, "Your answer to this line was right") from None
+    return ExplanationOut(text=explanation.text, explainer=explanation.explainer)
+
+
 async def show(session: AsyncSession, exercise: PracticeExercise) -> ExerciseOut:
     concepts = {concept.id: concept for concept in await session.scalars(
         select(Concept).where(Concept.id.in_(exercise.concept_ids)))}
-    lines = await session.execute(
-        select(Item, Exercise).join(Exercise, Item.exercise_id == Exercise.id)
-        .join(PracticeLine, PracticeLine.item_id == Item.id)
-        .where(PracticeLine.exercise_id == exercise.id).order_by(PracticeLine.position)
-    )
     is_new = exercise.kind == "new"
+    lines = await next_exercise.lines_of(session, exercise)
     return ExerciseOut(
-        id=exercise.id, kind=exercise.kind, reason=exercise.reason,
+        id=exercise.id, kind=exercise.kind, reason=exercise.reason, generator=exercise.generator,
         concepts=[ConceptOut(id=c.id, title=c.title, title_en=c.title_en,
                              explanation=c.explanation if is_new else None,
                              explanation_en=c.explanation_en if is_new else None)
                   for c in (concepts[id] for id in exercise.concept_ids)],
-        lines=[LineOut(id=item.id, type=source.type, instruction=source.instruction,
-                       instruction_en=source.instruction_en, example=source.example, example_en=source.example_en,
-                       word_bank=source.word_bank, options=item.options, text=item.text, gaps=len(item.answers))
-               for item, source in lines],
+        lines=[LineOut(id=line.item_id, gaps=len(line.answers), words=words, **line.model_dump(include=set(LineOut.model_fields)))
+               for line, words in zip(lines, await hover_words(session, lines))],
     )
+
+
+async def hover_words(session: AsyncSession, lines: list[Line]) -> list[list[HoverWord]]:
+    return [[HoverWord(**asdict(word)) for word in words] for words in await translate(session, lines)]
 
 
 async def show_result(session: AsyncSession, exercise: PracticeExercise) -> ExerciseResult:
     """Read back from what was saved, so it is the same every time."""
-    lines = await session.execute(
-        select(Item, Attempt).join(Attempt, Attempt.item_id == Item.id)
-        .join(PracticeLine, (PracticeLine.item_id == Item.id) & (PracticeLine.exercise_id == Attempt.exercise_id))
-        .where(Attempt.exercise_id == exercise.id).order_by(PracticeLine.position)
-    )
+    lines = await next_exercise.lines_of(session, exercise)
+    attempts = await session.scalars(select(Attempt).where(Attempt.exercise_id == exercise.id).order_by(Attempt.position))
     changes: dict[str, ConceptResult] = {}
     for evidence, concept, mastered_at in await session.execute(
         select(Evidence, Concept, Mastery.mastered_at)
@@ -166,9 +200,10 @@ async def show_result(session: AsyncSession, exercise: PracticeExercise) -> Exer
     )
     return ExerciseResult(
         id=exercise.id,
-        lines=[LineResult(id=item.id, text=item.text, text_en=item.text_en,
-                          gaps=[GapResult(typed=typed, **result) for typed, result in zip(attempt.answers, attempt.results)])
-               for item, attempt in lines],
+        lines=[LineResult(id=line.item_id, text=line.text, text_en=line.text_en,
+                          gaps=[GapResult(typed=typed, **result) for typed, result in zip(attempt.answers, attempt.results)],
+                          words=words)
+               for line, attempt, words in zip(lines, attempts, await hover_words(session, lines))],
         concepts=list(changes.values()),
         new_words=[WordOut(id=word.id, es=word.es, en=word.en) for word in new_words],
     )
